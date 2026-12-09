@@ -13,6 +13,24 @@ parser = argparse.ArgumentParser(
     description="Model splitting placement and chaining with block-based MSPR"
 )
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -29,6 +47,18 @@ parser.add_argument(
     ),
 )
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -168,11 +198,6 @@ def main():
     layer_count = len(data)
     if layer_count == 0:
         raise ValueError("The model contains no layers.")
-    if layer_count == 1 and origin != destination:
-        raise ValueError(
-            "With one layer, the first-layer-at-origin and "
-            "last-layer-at-destination restrictions conflict."
-        )
 
     physical_nodes = list(physical_network.nodes())
     physical_edges = list(physical_network.edges())
@@ -201,6 +226,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -240,10 +269,12 @@ def main():
         )
 
     def communication_cost(i, j, stage):
-        """Cost of moving the output of layer stage-1 from i to j."""
         value = delay[i, j]
         if not is_test:
             value += delay.get((j, i), delay[i, j])
+        if stage == 0:
+            return value + input_link_transmission_delay(i, j)
+
         layer = stage - 1
         value += bs * activation_bytes[layer] / rate[i, j]
         if not is_test:
@@ -266,269 +297,215 @@ def main():
     zero_activation = tuple(0.0 for _ in physical_nodes)
 
     start_time = time.perf_counter()
-    heap_stats = HeapStats(0)
+    # A label is a complete state in the expanded state space.  Labels
+    # with the same key retain only the cheapest cost; movement does not
+    # change resources, so a more expensive duplicate can never help.
+    labels = []
+    best_label_for_key = {}
     heap = []
-    if layer_count == 1:
-        storage = layer_memory[0]
-        activation_memory = bs * activation_bytes[0]
-        total_memory = storage + activation_memory
-        if storage > storage_capacity[origin] or total_memory > memory_capacity[origin]:
-            raise RuntimeError("Layer 0 does not fit at the origin.")
-        selected_hosts = [origin]
-        objective_value = layer_compute_cost(origin, 0)
-        physical_path_by_stage = {}
-        selected_blocks = [
-            {
-                "start_layer": 0,
-                "end_layer": 0,
-                "physical_node": origin,
-                "storage": storage,
-                "activation_memory": activation_memory,
-                "memory": total_memory,
-            }
-        ]
-        mspr_elapsed = 0.0
-        block_advance_count = 0
-        state_count = 1
-    else:
-        # A label is a complete state in the expanded state space.  Labels
-        # with the same key retain only the cheapest cost; movement does not
-        # change resources, so a more expensive duplicate can never help.
-        labels = []
-        best_label_for_key = {}
-        heap = []
-        heap_stats = HeapStats(1)
+    heap_stats = HeapStats(1)
 
-        def state_key(stage, node, storage_usage, activation_usage):
-            return (stage, node, storage_usage, activation_usage)
+    def state_key(stage, node, storage_usage, activation_usage):
+        return (stage, node, storage_usage, activation_usage)
 
-        def add_label(
-            stage,
-            node,
-            cost,
-            storage_usage,
-            activation_usage,
-            parent_id,
-            action,
-            payload,
-        ):
-            check_timeout(start_time)
-            key = state_key(stage, node, storage_usage, activation_usage)
-            old_id = best_label_for_key.get(key)
-            if old_id is not None and labels[old_id]["cost"] <= cost:
-                return None
-
-            label_id = len(labels)
-            labels.append(
-                {
-                    "stage": stage,
-                    "node": node,
-                    "cost": cost,
-                    "storage": storage_usage,
-                    "activation": activation_usage,
-                    "parent": parent_id,
-                    "action": action,
-                    "payload": payload,
-                    "settled": False,
-                }
-            )
-            best_label_for_key[key] = label_id
-            heap_stats.push(heap, (cost, label_id))
-            return label_id
-
-        def pop_minimum_label():
-            while heap:
-                check_timeout(start_time)
-                cost, label_id = heap_stats.pop(heap)
-                label = labels[label_id]
-                key = state_key(
-                    label["stage"],
-                    label["node"],
-                    label["storage"],
-                    label["activation"],
-                )
-                if best_label_for_key.get(key) != label_id:
-                    heap_stats.mark_stale()
-                    continue
-                if label["settled"]:
-                    heap_stats.mark_stale()
-                    continue
-                label["settled"] = True
-                return label_id
+    def add_label(
+        stage,
+        node,
+        cost,
+        storage_usage,
+        activation_usage,
+        parent_id,
+        action,
+        payload,
+    ):
+        check_timeout(start_time)
+        key = state_key(stage, node, storage_usage, activation_usage)
+        old_id = best_label_for_key.get(key)
+        if old_id is not None and labels[old_id]["cost"] <= cost:
             return None
 
-        def is_block_candidate(block_end, node):
-            # A block containing the final layer is allowed only at d.
-            return block_end < layer_count - 1 or node == destination
-
-        block_advance_count = 0
-
-        def relax_block(label_id, block_end):
-            check_timeout(start_time)
-            nonlocal block_advance_count
-            label = labels[label_id]
-            block_start = label["stage"]
-            node = label["node"]
-            if block_start >= layer_count:
-                return
-
-            block_storage = memory_prefix[block_end + 1] - memory_prefix[block_start]
-            block_activation_memory = max(
-                bs * activation_bytes[layer]
-                for layer in range(block_start, block_end + 1)
-            )
-            node_position = node_index[node]
-            next_storage = list(label["storage"])
-            next_activation = list(label["activation"])
-            next_storage[node_position] += block_storage
-            next_activation[node_position] = max(
-                next_activation[node_position], block_activation_memory
-            )
-            aggregate_memory = (
-                next_storage[node_position] + next_activation[node_position]
-            )
-
-            # This is the ILP-equivalent test.  Storage is summed over every
-            # layer ever assigned to this node, while activation is the
-            # maximum over every such layer, including earlier visits.
-            if (
-                next_storage[node_position] > storage_capacity[node]
-                or aggregate_memory > memory_capacity[node]
-                or not is_block_candidate(block_end, node)
-            ):
-                return
-
-            next_stage = block_end + 1
-            candidate_cost = label["cost"] + block_compute_cost(
-                node, block_start, block_end
-            )
-            add_label(
-                next_stage,
-                node,
-                candidate_cost,
-                tuple(next_storage),
-                tuple(next_activation),
-                label_id,
-                "placement_block",
-                (block_start, block_end),
-            )
-            block_advance_count += 1
-
-        # Seed the search with every feasible initial block 0..j at origin.
-        # This is important: checking only M_0 would fail to account for
-        # later layers placed in the same origin block.
-        initial_label_id = len(labels)
+        label_id = len(labels)
         labels.append(
             {
-                "stage": 0,
-                "node": origin,
-                "cost": 0.0,
-                "storage": zero_storage,
-                "activation": zero_activation,
-                "parent": None,
-                "action": "initial",
-                "payload": None,
-                "settled": True,
+                "stage": stage,
+                "node": node,
+                "cost": cost,
+                "storage": storage_usage,
+                "activation": activation_usage,
+                "parent": parent_id,
+                "action": action,
+                "payload": payload,
+                "settled": False,
             }
         )
-        for block_end in range(layer_count):
-            check_timeout(start_time)
-            relax_block(initial_label_id, block_end)
+        best_label_for_key[key] = label_id
+        heap_stats.push(heap, (cost, label_id))
+        return label_id
 
-        # Measure only the label-setting search, consistently with the other
-        # algorithms; initialization and initial-label generation are setup.
-        target_label_id = None
-        while (label_id := pop_minimum_label()) is not None:
+    def pop_minimum_label():
+        while heap:
             check_timeout(start_time)
+            cost, label_id = heap_stats.pop(heap)
             label = labels[label_id]
-            stage = label["stage"]
-            node = label["node"]
-            if stage == layer_count and node == destination:
-                target_label_id = label_id
-                break
-
-            if stage >= layer_count:
-                # A completed placement at a non-destination node is not a
-                # valid target, and there is no reason to move after layer L.
+            key = state_key(
+                label["stage"],
+                label["node"],
+                label["storage"],
+                label["activation"],
+            )
+            if best_label_for_key.get(key) != label_id:
+                heap_stats.mark_stale()
                 continue
+            if label["settled"]:
+                heap_stats.mark_stale()
+                continue
+            label["settled"] = True
+            return label_id
+        return None
 
-            # Consecutive blocks at the same node are redundant: the longer
-            # block was enumerated from the predecessor label.  Suppressing
-            # only this case avoids duplicate labels while still allowing a
-            # node to be revisited after physical movement.
-            if label["action"] != "placement_block":
-                for block_end in range(stage, layer_count):
-                    relax_block(label_id, block_end)
+    block_advance_count = 0
 
-            for next_node in physical_network.successors(node):
-                check_timeout(start_time)
-                next_cost = label["cost"] + communication_cost(node, next_node, stage)
-                add_label(
-                    stage,
-                    next_node,
-                    next_cost,
-                    label["storage"],
-                    label["activation"],
-                    label_id,
-                    "physical",
-                    (node, next_node, stage),
-                )
-
+    def relax_block(label_id, block_end):
         check_timeout(start_time)
-        if target_label_id is None:
-            raise RuntimeError("MSPR could not find a feasible placement path.")
-        end_time = time.perf_counter()
-        mspr_elapsed = (end_time - start_time) * 1000
-        objective_value = labels[target_label_id]["cost"]
-        state_count = len(best_label_for_key)
+        nonlocal block_advance_count
+        label = labels[label_id]
+        block_start = label["stage"]
+        node = label["node"]
+        if block_start >= layer_count:
+            return
 
-        # Reconstruct placements and physical links from the expanded-label
-        # parent chain.
-        selected_host_by_layer = {}
-        selected_blocks = []
-        physical_path_by_stage = {}
-        current_label_id = target_label_id
-        while current_label_id != initial_label_id:
-            label = labels[current_label_id]
-            parent_id = label["parent"]
-            if parent_id is None:
-                raise RuntimeError("Incomplete MSPR parent information.")
-            if label["action"] == "placement_block":
-                block_start, block_end = label["payload"]
-                selected_blocks.append(
-                    {
-                        "start_layer": block_start,
-                        "end_layer": block_end,
-                        "physical_node": label["node"],
-                        "storage": memory_prefix[block_end + 1]
-                        - memory_prefix[block_start],
-                        "activation_memory": max(
+        block_storage = memory_prefix[block_end + 1] - memory_prefix[block_start]
+        block_activation_memory = max(
+            bs * activation_bytes[layer]
+            for layer in range(block_start, block_end + 1)
+        )
+        node_position = node_index[node]
+        next_storage = list(label["storage"])
+        next_activation = list(label["activation"])
+        next_storage[node_position] += block_storage
+        next_activation[node_position] = max(
+            next_activation[node_position], block_activation_memory
+        )
+        aggregate_memory = (
+            next_storage[node_position] + next_activation[node_position]
+        )
+
+        # This is the ILP-equivalent test.  Storage is summed over every
+        # layer ever assigned to this node, while activation is the
+        # maximum over every such layer, including earlier visits.
+        if (
+            next_storage[node_position] > storage_capacity[node]
+            or aggregate_memory > memory_capacity[node]
+        ):
+            return
+
+        next_stage = block_end + 1
+        candidate_cost = label["cost"] + block_compute_cost(
+            node, block_start, block_end
+        )
+        add_label(
+            next_stage,
+            node,
+            candidate_cost,
+            tuple(next_storage),
+            tuple(next_activation),
+            label_id,
+            "placement_block",
+            (block_start, block_end),
+        )
+        block_advance_count += 1
+
+    initial_label_id = add_label(
+        0, origin, 0.0, zero_storage, zero_activation, None, "initial", None
+    )
+
+    target_label_id = None
+    while (label_id := pop_minimum_label()) is not None:
+        check_timeout(start_time)
+        label = labels[label_id]
+        stage = label["stage"]
+        node = label["node"]
+        if stage == layer_count and node == destination:
+            target_label_id = label_id
+            break
+
+        # Consecutive blocks at the same node are redundant: the longer
+        # block was enumerated from the predecessor label.  Suppressing
+        # only this case avoids duplicate labels while still allowing a
+        # node to be revisited after physical movement.
+        if label["action"] != "placement_block":
+            for block_end in range(stage, layer_count):
+                relax_block(label_id, block_end)
+
+        for next_node in physical_network.successors(node):
+            check_timeout(start_time)
+            next_cost = label["cost"] + communication_cost(node, next_node, stage)
+            add_label(
+                stage,
+                next_node,
+                next_cost,
+                label["storage"],
+                label["activation"],
+                label_id,
+                "physical",
+                (node, next_node, stage),
+            )
+
+    check_timeout(start_time)
+    if target_label_id is None:
+        raise RuntimeError("MSPR could not find a feasible placement path.")
+    end_time = time.perf_counter()
+    mspr_elapsed = (end_time - start_time) * 1000
+    objective_value = labels[target_label_id]["cost"]
+    state_count = len(best_label_for_key)
+
+    # Reconstruct placements and physical links from the expanded-label
+    # parent chain.
+    selected_host_by_layer = {}
+    selected_blocks = []
+    physical_path_by_stage = {}
+    current_label_id = target_label_id
+    while current_label_id != initial_label_id:
+        label = labels[current_label_id]
+        parent_id = label["parent"]
+        if parent_id is None:
+            raise RuntimeError("Incomplete MSPR parent information.")
+        if label["action"] == "placement_block":
+            block_start, block_end = label["payload"]
+            selected_blocks.append(
+                {
+                    "start_layer": block_start,
+                    "end_layer": block_end,
+                    "physical_node": label["node"],
+                    "storage": memory_prefix[block_end + 1]
+                    - memory_prefix[block_start],
+                    "activation_memory": max(
+                        bs * activation_bytes[layer]
+                        for layer in range(block_start, block_end + 1)
+                    ),
+                    "memory": (
+                        memory_prefix[block_end + 1]
+                        - memory_prefix[block_start]
+                        + max(
                             bs * activation_bytes[layer]
                             for layer in range(block_start, block_end + 1)
-                        ),
-                        "memory": (
-                            memory_prefix[block_end + 1]
-                            - memory_prefix[block_start]
-                            + max(
-                                bs * activation_bytes[layer]
-                                for layer in range(block_start, block_end + 1)
-                            )
-                        ),
-                    }
-                )
-                for layer in range(block_start, block_end + 1):
-                    selected_host_by_layer[layer] = label["node"]
-            elif label["action"] == "physical":
-                i, j, physical_stage = label["payload"]
-                physical_path_by_stage.setdefault(physical_stage, []).append((i, j))
-            current_label_id = parent_id
+                        )
+                    ),
+                }
+            )
+            for layer in range(block_start, block_end + 1):
+                selected_host_by_layer[layer] = label["node"]
+        elif label["action"] == "physical":
+            i, j, physical_stage = label["payload"]
+            physical_path_by_stage.setdefault(physical_stage, []).append((i, j))
+        current_label_id = parent_id
 
-        if set(selected_host_by_layer) != set(range(layer_count)):
-            raise RuntimeError("Incomplete block placement reconstruction.")
-        selected_hosts = [selected_host_by_layer[layer] for layer in range(layer_count)]
-        selected_blocks.reverse()
-        for stage in physical_path_by_stage:
-            physical_path_by_stage[stage].reverse()
+    if set(selected_host_by_layer) != set(range(layer_count)):
+        raise RuntimeError("Incomplete block placement reconstruction.")
+    selected_hosts = [selected_host_by_layer[layer] for layer in range(layer_count)]
+    selected_blocks.reverse()
+    for stage in physical_path_by_stage:
+        physical_path_by_stage[stage].reverse()
 
     # Verify the reconstructed blocks independently of the search. This is a
     # defensive check that makes the hard-constraint guarantee explicit.
@@ -635,27 +612,33 @@ def main():
         for layer in range(layer_count)
     )
 
+    input_link_delay = stage_path_cost(
+        0,
+        lambda i, j, _stage: delay[i, j]
+        + (0 if is_test else delay.get((j, i), delay[i, j])),
+    )
     link_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
+    link_delay_by_layer[-1] = input_link_delay
     activation_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: bs * activation_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
     gradient_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: bs * gradient_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
 
     results = {
@@ -695,6 +678,11 @@ def main():
         "physical_path": physical_path,
         "imaginary_link_placement": placement,
         "splitting_points": splitting_points,
+        "input_bytes_per_sample": input_bytes_per_sample,
+        "input_batch_bytes": input_batch_bytes,
+        "input_transmission_delay": stage_path_cost(
+            0, lambda i, j, _stage: input_link_transmission_delay(i, j)
+        ),
         "overall_forward_propagation_delay": forward_delay,
         "overall_link_propagation_delay": sum(link_delay_by_layer.values()),
         "overall_activation_transmission_delay": sum(
@@ -708,7 +696,7 @@ def main():
         "link_propagation_delay": link_delay_by_layer,
         "activation_transmission_delay": activation_delay_by_layer,
         "activation_bytes": {
-            layer: activation_bytes[layer] for layer in range(layer_count - 1)
+            layer: activation_bytes[layer] for layer in range(layer_count)
         },
     }
 
@@ -724,7 +712,7 @@ def main():
         }
         results["gradient_transmission_delay"] = gradient_delay_by_layer
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(layer_count - 1)
+            layer: gradient_bytes[layer] for layer in range(layer_count)
         }
 
     os.makedirs(resdir, exist_ok=True)

@@ -12,6 +12,24 @@ parser = argparse.ArgumentParser(
     description="Model splitting placement and chaining with Layered graph+Dijkstra"
 )
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -25,6 +43,18 @@ parser.add_argument(
     help="Accepted for command-line compatibility; ignored by Dijkstra.",
 )
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -139,11 +169,6 @@ def main():
     layer_count = len(data)
     if layer_count == 0:
         raise ValueError("The model contains no layers.")
-    if layer_count == 1 and origin != destination:
-        raise ValueError(
-            "With one layer, the first-layer-at-origin and "
-            "last-layer-at-destination restrictions conflict."
-        )
 
     physical_nodes = list(physical_network.nodes())
     physical_edges = list(physical_network.edges())
@@ -159,6 +184,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -191,13 +220,14 @@ def main():
             value += tau[node] + kappa[node] * bwd_flops[layer]
         return value
 
-    def communication_cost(i, j, layer):
-        # This is the cost of the physical segment from model layer `layer`
-        # to model layer `layer + 1`.  There is no segment after the final
-        # layer because the final layer is fixed at destination.
+    def communication_cost(i, j, stage):
         value = delay[i, j]
         if not is_test:
             value += delay.get((j, i), delay[i, j])
+        if stage == 0:
+            return value + input_link_transmission_delay(i, j)
+
+        layer = stage - 1
         value += bs * activation_bytes[layer] / rate[i, j]
         if not is_test:
             value += bs * gradient_bytes[layer] / rate[i, j]
@@ -212,32 +242,22 @@ def main():
         for node in physical_nodes:
             layered_graph.add_node((node, stage), stage=stage)
 
-    # Physical edges are copied into stages 1,...,L-1.  Stage 0 is omitted
-    # because layer 0 is fixed at origin; stage L is omitted because the
-    # final layer is fixed at destination.
-    for stage in range(1, layer_count):
+    # Include routes before the first layer and after the final layer.
+    for stage in range(layer_count + 1):
         for i, j in physical_edges:
-            layer = stage - 1
             layered_graph.add_edge(
                 (i, stage),
                 (j, stage),
                 edge_type="physical",
                 stage=stage,
                 physical_edge=(i, j),
-                weight=communication_cost(i, j, layer),
+                weight=communication_cost(i, j, stage),
             )
 
     # Imaginary edges represent layer placement.  Their weights are the
     # computation costs of the corresponding model layer.
     for layer in range(layer_count):
-        if layer == 0:
-            candidates = [origin]
-        elif layer == layer_count - 1:
-            candidates = [destination]
-        else:
-            candidates = physical_nodes
-
-        for node in candidates:
+        for node in physical_nodes:
             layered_graph.add_edge(
                 (node, layer),
                 (node, layer + 1),
@@ -379,27 +399,33 @@ def main():
         for layer in range(layer_count)
     )
 
+    input_link_delay = sum_stage_cost(
+        0,
+        lambda i, j: delay[i, j]
+        + (0 if is_test else delay.get((j, i), delay[i, j])),
+    )
     link_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
+    link_delay_by_layer[-1] = input_link_delay
     activation_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: bs * activation_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
     gradient_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: bs * gradient_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
 
     results = {
@@ -420,6 +446,9 @@ def main():
         "x": service_path,
         "imaginary_link_placement": placement,
         "splitting_points": splitting_points,
+        "input_bytes_per_sample": input_bytes_per_sample,
+        "input_batch_bytes": input_batch_bytes,
+        "input_transmission_delay": sum_stage_cost(0, input_link_transmission_delay),
         "overall_forward_propagation_delay": forward_delay,
         "overall_link_propagation_delay": sum(link_delay_by_layer.values()),
         "overall_activation_transmission_delay": sum(
@@ -433,7 +462,7 @@ def main():
         "link_propagation_delay": link_delay_by_layer,
         "activation_transmission_delay": activation_delay_by_layer,
         "activation_bytes": {
-            layer: activation_bytes[layer] for layer in range(layer_count - 1)
+            layer: activation_bytes[layer] for layer in range(layer_count)
         },
     }
 
@@ -449,7 +478,7 @@ def main():
         }
         results["gradient_transmission_delay"] = gradient_delay_by_layer
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(layer_count - 1)
+            layer: gradient_bytes[layer] for layer in range(layer_count)
         }
 
     os.makedirs(resdir, exist_ok=True)

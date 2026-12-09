@@ -10,6 +10,24 @@ import pulp
 
 parser = argparse.ArgumentParser(description="Model splitting with a layered graph")
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -18,6 +36,18 @@ parser.add_argument("--is_test", action="store_true")
 parser.add_argument("--is_cpu", action="store_true")
 parser.add_argument("--capacity", type=float, default=None)
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -77,6 +107,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -213,32 +247,17 @@ def main():
     #             f"activation_memory_{node},{layer}",
     #         )
 
-    # Match the boundary restrictions in the original formulation:
-    # layer 0 is executed at origin and layer L-1 at destination.  Therefore
-    # stage 0 and stage L contain only their Imaginary-link transition and no
-    # Physical-network path.
-    problem += y[(origin, 0), (origin, 1)] == 1, "first_layer_at_origin"
-    problem += (
-        y[(destination, L - 1), (destination, L)] == 1,
-        ("last_layer_at_destination"),
-    )
-    for i, j in physical_edges:
-        problem += y[(i, 0), (j, 0)] == 0, f"no_physical_path_before_layer0_{i},{j}"
-        problem += y[(i, L), (j, L)] == 0, f"no_physical_path_after_last_layer_{i},{j}"
-
     def physical_link_cost(i, j, stage):
-        # Match model_splitting_placement_chaining.py: the source-to-first-
-        # layer segment is not included in link_propagation_delay.
-        value = 0
-        if stage >= 1:
-            value = delay[(i, j)]
-            if not is_test:
-                value += delay.get((j, i), delay[(i, j)])
-        if 1 <= stage <= L - 1:
-            layer = stage - 1
-            value += bs * activation_bytes[layer] / rate[(i, j)]
-            if not is_test:
-                value += bs * gradient_bytes[layer] / rate[(i, j)]
+        value = delay[i, j]
+        if not is_test:
+            value += delay.get((j, i), delay[i, j])
+        if stage == 0:
+            return value + input_link_transmission_delay(i, j)
+
+        layer = stage - 1
+        value += bs * activation_bytes[layer] / rate[i, j]
+        if not is_test:
+            value += bs * gradient_bytes[layer] / rate[i, j]
         return value
 
     objective_terms = []
@@ -354,8 +373,6 @@ def main():
         )
 
     def selected_transmission_delay(layer, data_bytes):
-        if layer >= L - 1:
-            return 0
         return sum(
             value * bs * data_bytes[layer] / rate[(i, j)]
             for i, j, value in physical_edges_by_stage[layer + 1]
@@ -366,23 +383,29 @@ def main():
         + kappa[selected_hosts[layer]] * fwd_flops[layer]
         for layer in range(L)
     }
+    results["input_bytes_per_sample"] = input_bytes_per_sample
+    results["input_batch_bytes"] = input_batch_bytes
+    results["input_transmission_delay"] = sum(
+        value * input_link_transmission_delay(i, j)
+        for i, j, value in physical_edges_by_stage[0]
+    )
     results["overall_forward_propagation_delay"] = sum(forward_delays.values())
     results["forward_propagation_delay"] = forward_delays
     results["overall_link_propagation_delay"] = sum(
-        selected_link_delay(layer) for layer in range(L)
+        selected_link_delay(layer) for layer in range(-1, L)
     )
     results["link_propagation_delay"] = {
-        layer: selected_link_delay(layer) for layer in range(L)
+        layer: selected_link_delay(layer) for layer in range(-1, L)
     }
     results["activation_transmission_delay"] = {
         layer: selected_transmission_delay(layer, activation_bytes)
-        for layer in range(L - 1)
+        for layer in range(L)
     }
     results["overall_activation_transmission_delay"] = sum(
         results["activation_transmission_delay"].values()
     )
     results["activation_bytes"] = {
-        layer: activation_bytes[layer] for layer in range(L - 1)
+        layer: activation_bytes[layer] for layer in range(L)
     }
 
     if not is_test:
@@ -395,13 +418,13 @@ def main():
         results["backward_propagation_delay"] = backward_delays
         results["gradient_transmission_delay"] = {
             layer: selected_transmission_delay(layer, gradient_bytes)
-            for layer in range(L - 1)
+            for layer in range(L)
         }
         results["overall_gradient_transmission_delay"] = sum(
             results["gradient_transmission_delay"].values()
         )
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(L - 1)
+            layer: gradient_bytes[layer] for layer in range(L)
         }
 
     results["objective_value"] = pulp.value(problem.objective)
@@ -429,11 +452,11 @@ def main():
     print("is_cpu =", is_cpu)
     print("origin =", origin, "destination =", destination)
     print("last layer flops =", fwd_flops[-1])
-    print("destination tau =", tau[destination])
-    print("destination kappa =", kappa[destination])
+    print("final layer host tau =", tau[selected_hosts[-1]])
+    print("final layer host kappa =", kappa[selected_hosts[-1]])
     print(
         "last layer compute delay =",
-        tau[destination] + kappa[destination] * fwd_flops[-1],
+        tau[selected_hosts[-1]] + kappa[selected_hosts[-1]] * fwd_flops[-1],
     )
 
 

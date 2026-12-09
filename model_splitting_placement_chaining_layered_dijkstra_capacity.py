@@ -10,11 +10,29 @@ import pandas as pd
 
 parser = argparse.ArgumentParser(
     description=(
-        "Capacity-constrained model splitting with a layered-graph "
-        "resource-constrained shortest-path label-setting algorithm"
+        "Capacity-constrained model splitting with an explicit layered graph "
+        "and hash-based exact-state label deduplication"
     )
 )
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -26,11 +44,22 @@ parser.add_argument(
     type=float,
     default=None,
     help=(
-        "Capacity for every node except origin and destination. "
-        "If omitted, use 1e10, as in the layered ILP."
+        "Capacity for every physical node. If omitted, use 1e10, as in the layered ILP."
     ),
 )
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -165,11 +194,6 @@ def main():
     layer_count = len(data)
     if layer_count == 0:
         raise ValueError("The model contains no layers.")
-    if layer_count == 1 and origin != destination:
-        raise ValueError(
-            "With one layer, the first-layer-at-origin and "
-            "last-layer-at-destination restrictions conflict."
-        )
 
     physical_nodes = list(physical_network.nodes())
     physical_edges = list(physical_network.edges())
@@ -191,6 +215,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -223,10 +251,14 @@ def main():
             value += tau[node] + kappa[node] * bwd_flops[layer]
         return value
 
-    def communication_cost(i, j, layer):
+    def communication_cost(i, j, stage):
         value = delay[i, j]
         if not is_test:
             value += delay.get((j, i), delay[i, j])
+        if stage == 0:
+            return value + input_link_transmission_delay(i, j)
+
+        layer = stage - 1
         value += bs * activation_bytes[layer] / rate[i, j]
         if not is_test:
             value += bs * gradient_bytes[layer] / rate[i, j]
@@ -240,9 +272,8 @@ def main():
         for node in physical_nodes:
             layered_graph.add_node((node, stage), stage=stage)
 
-    # No communication is allowed before layer 0 or after the final layer.
-    for stage in range(1, layer_count):
-        layer = stage - 1
+    # Include routes before the first layer and after the final layer.
+    for stage in range(layer_count + 1):
         for i, j in physical_edges:
             layered_graph.add_edge(
                 (i, stage),
@@ -250,17 +281,11 @@ def main():
                 edge_type="physical",
                 stage=stage,
                 physical_edge=(i, j),
-                weight=communication_cost(i, j, layer),
+                weight=communication_cost(i, j, stage),
             )
 
     for layer in range(layer_count):
-        if layer == 0:
-            candidates = (origin,)
-        elif layer == layer_count - 1:
-            candidates = (destination,)
-        else:
-            candidates = physical_nodes
-        for node in candidates:
+        for node in physical_nodes:
             layered_graph.add_edge(
                 (node, layer),
                 (node, layer + 1),
@@ -280,71 +305,37 @@ def main():
 
     start_search = time.perf_counter()
 
-    # A single distance per (node, stage) cannot represent the capacity
-    # history.  Each label therefore stores cumulative storage and maximum
-    # activation memory at every physical node.  Labels are organized by
-    # layered node, and a label is retained only if no label at that same
-    # layered node has both no greater cost and no greater resource usage.
-    # This is safe because all later resource increments are non-negative and
-    # depend only on the layered node and the continuation, not on the path
-    # used to reach it.
+    # Block-normalized label search on the EXPLICIT NetworkX layered graph.
+    # Physical hops are expanded individually; consecutive imaginary edges
+    # are condensed into one search transition (but reconstructed exactly).
+    # This matches blocked_mspr's exact-key pruning and block normalization.
     node_index = {node: index for index, node in enumerate(physical_nodes)}
     zero_storage = (0.0,) * len(physical_nodes)
     zero_activation = (0.0,) * len(physical_nodes)
 
     labels = []
-    labels_by_state = {}
+    best_label_for_key = {}
     heap = []
     heap_stats = HeapStats(1)
-    number_of_labels_pruned_by_dominance = 0
+    number_of_labels_pruned_by_exact_match = 0
+    number_of_labels_replaced = 0
+    block_advance_count = 0
+    physical_advance_count = 0
 
-    def resource_vector_dominates(
-        left_cost,
-        left_storage,
-        left_activation,
-        right_cost,
-        right_storage,
-        right_activation,
-    ):
-        """Return whether the left resource/cost tuple covers the right one.
+    def state_key(state, storage, activation):
+        return (state, storage, activation)
 
-        Equality is included deliberately: an identical label is redundant.
-        All values are non-negative, so componentwise domination remains valid
-        for every continuation of the two paths.
-        """
-        return (
-            left_cost <= right_cost
-            and all(
-                left_value <= right_value
-                for left_value, right_value in zip(left_storage, right_storage)
-            )
-            and all(
-                left_value <= right_value
-                for left_value, right_value in zip(left_activation, right_activation)
-            )
-        )
-
-    def add_label(state, cost, storage, activation, parent_id, edge):
-        """Insert a label if it is not dominated at its layered node."""
-        nonlocal number_of_labels_pruned_by_dominance
-
-        check_timeout(start_search)
-        state_labels = labels_by_state.setdefault(state, [])
-        for old_id in state_labels:
-            check_timeout(start_search)
-            old_label = labels[old_id]
-            if old_label["dominated"]:
-                continue
-            if resource_vector_dominates(
-                old_label["cost"],
-                old_label["storage"],
-                old_label["activation"],
-                cost,
-                storage,
-                activation,
-            ):
-                number_of_labels_pruned_by_dominance += 1
+    def add_label(state, cost, storage, activation, parent_id, edges, action):
+        nonlocal number_of_labels_pruned_by_exact_match
+        nonlocal number_of_labels_replaced
+        key = state_key(state, storage, activation)
+        old_id = best_label_for_key.get(key)
+        if old_id is not None:
+            if labels[old_id]["cost"] <= cost:
+                number_of_labels_pruned_by_exact_match += 1
                 return None
+            labels[old_id]["dominated"] = True
+            number_of_labels_replaced += 1
 
         label_id = len(labels)
         labels.append(
@@ -354,41 +345,17 @@ def main():
                 "storage": storage,
                 "activation": activation,
                 "parent": parent_id,
-                "edge": edge,
+                "edges": edges,
+                "action": action,
                 "settled": False,
                 "dominated": False,
             }
         )
-
-        # Remove labels dominated by the new label from this layered node's
-        # active frontier.  Settled labels are also marked so stale heap
-        # entries and already-generated descendants cannot affect the result.
-        for old_id in state_labels:
-            check_timeout(start_search)
-            old_label = labels[old_id]
-            if old_label["dominated"]:
-                continue
-            if resource_vector_dominates(
-                cost,
-                storage,
-                activation,
-                old_label["cost"],
-                old_label["storage"],
-                old_label["activation"],
-            ) and (
-                cost < old_label["cost"]
-                or storage != old_label["storage"]
-                or activation != old_label["activation"]
-            ):
-                old_label["dominated"] = True
-                number_of_labels_pruned_by_dominance += 1
-
-        state_labels.append(label_id)
+        best_label_for_key[key] = label_id
         heap_stats.push(heap, (cost, label_id))
         return label_id
 
     def pop_minimum_label():
-        """Pop the cheapest current label, ignoring stale heap entries."""
         while heap:
             check_timeout(start_search)
             cost, label_id = heap_stats.pop(heap)
@@ -396,61 +363,96 @@ def main():
             if label["dominated"] or label["settled"]:
                 heap_stats.mark_stale()
                 continue
-            if cost != label["cost"]:
+            key = state_key(label["state"], label["storage"], label["activation"])
+            if best_label_for_key.get(key) != label_id or cost != label["cost"]:
                 heap_stats.mark_stale()
                 continue
             label["settled"] = True
             return label_id
         return None
 
-    add_label(source, 0.0, zero_storage, zero_activation, None, None)
-
-    def resource_after_imaginary_edge(label, node, layer):
-        index = node_index[node]
+    # Longest feasible contiguous placement blocks are generated from the
+    # existing imaginary edges. An infeasible prefix cannot become feasible
+    # by extending it since storage and activation usages are nonnegative.
+    def relax_blocks(label_id):
+        nonlocal block_advance_count
+        label = labels[label_id]
+        node, stage = label["state"]
+        if stage >= layer_count:
+            return
+        position = node_index[node]
         storage = list(label["storage"])
         activation = list(label["activation"])
-        storage[index] += layer_storage_sizes[layer]
-        activation[index] = max(activation[index], bs * activation_bytes[layer])
+        block_edges = []
+        block_cost = 0.0
+        for layer in range(stage, layer_count):
+            check_timeout(start_search)
+            start = (node, layer)
+            end = (node, layer + 1)
+            if not layered_graph.has_edge(start, end):
+                break
+            edge = layered_graph[start][end]
+            if edge["edge_type"] != "imaginary":
+                break
+            storage[position] += layer_storage_sizes[layer]
+            activation[position] = max(
+                activation[position], bs * activation_bytes[layer]
+            )
+            if (
+                storage[position] > storage_capacity[node]
+                or storage[position] + activation[position] > memory_capacity[node]
+            ):
+                break
+            block_cost += edge["weight"]
+            block_edges.append((start, end))
+            if (
+                add_label(
+                    end,
+                    label["cost"] + block_cost,
+                    tuple(storage),
+                    tuple(activation),
+                    label_id,
+                    tuple(block_edges),
+                    "placement_block",
+                )
+                is not None
+            ):
+                block_advance_count += 1
 
-        if storage[index] > storage_capacity[node]:
-            return None
-        if storage[index] + activation[index] > memory_capacity[node]:
-            return None
-        return tuple(storage), tuple(activation)
+    add_label(source, 0.0, zero_storage, zero_activation, None, (), "initial")
+    start_search = time.perf_counter()
 
     target_label_id = None
     while (label_id := pop_minimum_label()) is not None:
         check_timeout(start_search)
         label = labels[label_id]
-
         state = label["state"]
         if state == sink:
             target_label_id = label_id
             break
+        # No adjacent placement blocks at the same node: they are covered
+        # already by the longer block from the predecessor state.
+        if label["action"] != "placement_block":
+            relax_blocks(label_id)
 
         for next_state in layered_graph.successors(state):
             check_timeout(start_search)
             edge_data = layered_graph[state][next_state]
-            next_storage = label["storage"]
-            next_activation = label["activation"]
-
-            if edge_data["edge_type"] == "imaginary":
-                layer = edge_data["layer"]
-                resources = resource_after_imaginary_edge(
-                    label, edge_data["physical_node"], layer
+            if edge_data["edge_type"] != "physical":
+                continue
+            if (
+                add_label(
+                    next_state,
+                    label["cost"] + edge_data["weight"],
+                    label["storage"],
+                    label["activation"],
+                    label_id,
+                    ((state, next_state),),
+                    "physical",
                 )
-                if resources is None:
-                    continue
-                next_storage, next_activation = resources
-
-            add_label(
-                next_state,
-                label["cost"] + edge_data["weight"],
-                next_storage,
-                next_activation,
-                label_id,
-                (state, next_state),
-            )
+                is not None
+            ):
+                physical_advance_count += 1
 
     check_timeout(start_search)
     end_search = time.perf_counter()
@@ -458,21 +460,21 @@ def main():
     elapsed_time_from_graph_creation = (end_search - graph_creation_start) * 1000
     if target_label_id is None:
         raise RuntimeError(
-            "The resource-constrained label-setting search could not find "
-            "a feasible placement path."
+            "The hash/block-normalized layered search found no feasible path."
         )
 
     objective_value = labels[target_label_id]["cost"]
 
-    # Reconstruct the selected layered-graph path from the winning label.
-    path_edges = []
+    # Expand block transitions back to ORIGINAL consecutive imaginary edges
+    # so all downstream reconstruction and output remain identical.
+    parts = []
     current_label_id = target_label_id
     while current_label_id is not None:
         label = labels[current_label_id]
-        if label["edge"] is not None:
-            path_edges.append(label["edge"])
+        if label["edges"]:
+            parts.append(label["edges"])
         current_label_id = label["parent"]
-    path_edges.reverse()
+    path_edges = [edge for part in reversed(parts) for edge in part]
 
     selected_hosts = [None] * layer_count
     physical_path_by_stage = {stage: [] for stage in range(layer_count + 1)}
@@ -561,35 +563,39 @@ def main():
         for layer in range(layer_count)
     )
 
+    input_link_delay = sum_stage_cost(
+        0,
+        lambda i, j: delay[i, j] + (0 if is_test else delay.get((j, i), delay[i, j])),
+    )
     link_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
+    link_delay_by_layer[-1] = input_link_delay
     activation_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: bs * activation_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
     gradient_delay_by_layer = {
         layer: sum_stage_cost(
             layer + 1,
             lambda i, j: bs * gradient_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
 
     target_label = labels[target_label_id]
     current_solution_state_label_count = sum(
-        1
-        for label_id in labels_by_state[target_label["state"]]
-        if not labels[label_id]["dominated"]
+        1 for key in best_label_for_key if key[0] == target_label["state"]
     )
+
     results = {
         "status": "Optimal",
         "objective_value": objective_value,
@@ -601,7 +607,13 @@ def main():
         "number_of_physical_nodes": len(physical_nodes),
         "number_of_physical_links": len(physical_edges),
         "number_of_labels_generated": len(labels),
-        "number_of_labels_pruned_by_dominance": number_of_labels_pruned_by_dominance,
+        "number_of_labels_pruned_by_exact_match": number_of_labels_pruned_by_exact_match,
+        "number_of_labels_replaced": number_of_labels_replaced,
+        "number_of_exact_states": len(best_label_for_key),
+        "number_of_block_advances": block_advance_count,
+        "number_of_physical_advances": physical_advance_count,
+        "state_representation": "(layered node, full storage tuple, full activation tuple)",
+        "label_pruning": "exact-state hash deduplication plus consecutive-block normalization",
         "number_of_labels_at_solution_state": current_solution_state_label_count,
         "heap_statistics": heap_stats.as_dict([heap]),
         "capacity_constraints": (
@@ -631,6 +643,9 @@ def main():
         "physical_path": physical_path,
         "imaginary_link_placement": placement,
         "splitting_points": splitting_points,
+        "input_bytes_per_sample": input_bytes_per_sample,
+        "input_batch_bytes": input_batch_bytes,
+        "input_transmission_delay": sum_stage_cost(0, input_link_transmission_delay),
         "overall_forward_propagation_delay": forward_delay,
         "overall_link_propagation_delay": sum(link_delay_by_layer.values()),
         "overall_activation_transmission_delay": sum(
@@ -644,7 +659,7 @@ def main():
         "link_propagation_delay": link_delay_by_layer,
         "activation_transmission_delay": activation_delay_by_layer,
         "activation_bytes": {
-            layer: activation_bytes[layer] for layer in range(layer_count - 1)
+            layer: activation_bytes[layer] for layer in range(layer_count)
         },
     }
 
@@ -660,7 +675,7 @@ def main():
         }
         results["gradient_transmission_delay"] = gradient_delay_by_layer
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(layer_count - 1)
+            layer: gradient_bytes[layer] for layer in range(layer_count)
         }
 
     os.makedirs(resdir, exist_ok=True)

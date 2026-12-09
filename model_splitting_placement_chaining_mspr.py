@@ -12,6 +12,24 @@ parser = argparse.ArgumentParser(
     description="Model splitting placement and chaining with MSPR"
 )
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -25,6 +43,18 @@ parser.add_argument(
     help="Accepted for command-line compatibility; ignored by MSPR.",
 )
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -139,11 +169,6 @@ def main():
     layer_count = len(data)
     if layer_count == 0:
         raise ValueError("The model contains no layers.")
-    if layer_count == 1 and origin != destination:
-        raise ValueError(
-            "With one layer, the first-layer-at-origin and "
-            "last-layer-at-destination restrictions conflict."
-        )
 
     physical_nodes = list(physical_network.nodes())
     physical_edges = list(physical_network.edges())
@@ -160,6 +185,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -193,15 +222,12 @@ def main():
         return value
 
     def communication_cost(i, j, stage):
-        """Cost of moving from layer stage-1 to layer stage.
-
-        stage=1 corresponds to layer 0 -> layer 1.  Communication after the
-        final layer is unnecessary because the final layer is fixed at the
-        destination, so MSPR only uses stages 1,...,L-1.
-        """
         value = delay[i, j]
         if not is_test:
             value += delay.get((j, i), delay[i, j])
+        if stage == 0:
+            return value + input_link_transmission_delay(i, j)
+
         layer = stage - 1
         value += bs * activation_bytes[layer] / rate[i, j]
         if not is_test:
@@ -213,156 +239,136 @@ def main():
     #   (stage, node) means that the packet is at node after completing
     #   layers 0,...,stage-1 and is searching for layer stage.
     #
-    # Layer 0 is fixed at origin, and layer L-1 is fixed at destination.
-    # The algorithm uses one heap per tour stage, as in MSPR, but does not
-    # construct the layered graph explicitly.
+    # Use one heap per stage without materializing the layered graph.
     start_time = time.perf_counter()
-    heap_stats = HeapStats(0)
-    if layer_count == 1:
-        selected_hosts = [origin]
-        objective_value = layer_compute_cost(origin, 0)
-        physical_path_by_stage = {}
-        mspr_elapsed = 0.0
-    else:
-        stage_count = layer_count + 1
-        infinity = float("inf")
-        distance = {
-            stage: {node: infinity for node in physical_nodes}
-            for stage in range(1, stage_count)
-        }
-        settled = {
-            stage: {node: False for node in physical_nodes}
-            for stage in range(1, stage_count)
-        }
-        parent = {
-            stage: {node: None for node in physical_nodes}
-            for stage in range(1, stage_count)
-        }
-        heaps = [[] for _ in range(stage_count)]
-        heap_stats = HeapStats(layer_count)
+    stage_count = layer_count + 1
+    infinity = float("inf")
+    distance = {
+        stage: {node: infinity for node in physical_nodes}
+        for stage in range(stage_count)
+    }
+    settled = {
+        stage: {node: False for node in physical_nodes}
+        for stage in range(stage_count)
+    }
+    parent = {
+        stage: {node: None for node in physical_nodes}
+        for stage in range(stage_count)
+    }
+    heaps = [[] for _ in range(stage_count)]
+    heap_stats = HeapStats(stage_count)
 
-        # Initial state: layer 0 is executed at origin.
-        initial_cost = layer_compute_cost(origin, 0)
-        distance[1][origin] = initial_cost
-        heap_stats.push(heaps[1], (initial_cost, origin), 0)
+    distance[0][origin] = 0.0
+    heap_stats.push(heaps[0], (0.0, origin), 0)
 
-        def is_candidate(stage, node):
-            # stage is the zero-based index of the next layer to place.
-            # All Physical nodes are candidates for intermediate layers;
-            # the final layer is fixed at destination.
-            return stage < layer_count - 1 or node == destination
-
-        def advance_to_next_stage(stage, node, base_cost):
-            """Place the next layer at node and update the next-stage heap."""
-            check_timeout(start_time)
-            if stage >= layer_count or not is_candidate(stage, node):
-                return
-            next_stage = stage + 1
-            candidate_cost = base_cost + layer_compute_cost(node, stage)
-            if candidate_cost < distance[next_stage][node]:
-                distance[next_stage][node] = candidate_cost
-                parent[next_stage][node] = (stage, node, "placement", stage)
-                heap_stats.push(
-                    heaps[next_stage],
-                    (candidate_cost, node),
-                    next_stage - 1,
-                )
-
-        def pop_global_minimum():
-            """Pop the minimum entry among all stage-specific heaps."""
-            best_stage = None
-            best_item = None
-            for stage in range(1, stage_count):
-                while heaps[stage]:
-                    check_timeout(start_time)
-                    cost, node = heaps[stage][0]
-                    if cost != distance[stage][node] or settled[stage][node]:
-                        heap_stats.pop(heaps[stage], stage - 1)
-                        heap_stats.mark_stale()
-                    else:
-                        break
-                if heaps[stage]:
-                    item = heaps[stage][0]
-                    if best_item is None or item < best_item:
-                        best_item = item
-                        best_stage = stage
-            if best_stage is None:
-                return None
-            cost, node = heap_stats.pop(heaps[best_stage], best_stage - 1)
-            return best_stage, node, cost
-
-        target = None
-        while True:
-            check_timeout(start_time)
-            item = pop_global_minimum()
-            if item is None:
-                break
-            stage, node, current_cost = item
-            if settled[stage][node]:
-                continue
-            settled[stage][node] = True
-
-            # The final layer is already completed in stage L.
-            if stage == layer_count and node == destination:
-                target = (stage, node)
-                break
-
-            # A layer may be placed at the current node without traversing a
-            # physical link.  This is the implicit zero-cost imaginary link.
-            advance_to_next_stage(stage, node, current_cost)
-
-            if stage >= layer_count:
-                continue
-
-            # Continue searching the current physical graph stage.  Whenever
-            # a better label for a candidate node is found, MSPR also inserts
-            # the corresponding next-stage label immediately.
-            for next_node in physical_network.successors(node):
-                check_timeout(start_time)
-                next_cost = current_cost + communication_cost(node, next_node, stage)
-                if next_cost < distance[stage][next_node]:
-                    distance[stage][next_node] = next_cost
-                    parent[stage][next_node] = (
-                        stage,
-                        node,
-                        "physical",
-                        (node, next_node, stage),
-                    )
-                    heap_stats.push(
-                        heaps[stage],
-                        (next_cost, next_node),
-                        stage - 1,
-                    )
-                    advance_to_next_stage(stage, next_node, next_cost)
-
+    def advance_to_next_stage(stage, node, base_cost):
+        """Place the next layer at node and update the next-stage heap."""
         check_timeout(start_time)
-        if target is None:
-            raise RuntimeError("MSPR could not find a feasible placement path.")
-        end_time = time.perf_counter()
-        mspr_elapsed = (end_time - start_time) * 1000
-        objective_value = distance[target[0]][target[1]]
+        if stage >= layer_count:
+            return
+        next_stage = stage + 1
+        candidate_cost = base_cost + layer_compute_cost(node, stage)
+        if candidate_cost < distance[next_stage][node]:
+            distance[next_stage][node] = candidate_cost
+            parent[next_stage][node] = (stage, node, "placement", stage)
+            heap_stats.push(
+                heaps[next_stage],
+                (candidate_cost, node),
+                next_stage,
+            )
 
-        # Reconstruct placements and physical links from the MSPR parent map.
-        selected_host_by_layer = {0: origin}
-        physical_path_by_stage = {}
-        current = target
-        while current != (1, origin):
-            stage, node = current
-            previous = parent[stage][node]
-            if previous is None:
-                raise RuntimeError("Incomplete MSPR parent information.")
-            previous_stage, previous_node, action, payload = previous
-            if action == "placement":
-                layer = payload
-                selected_host_by_layer[layer] = node
-            elif action == "physical":
-                i, j, physical_stage = payload
-                physical_path_by_stage.setdefault(physical_stage, []).append((i, j))
-            current = (previous_stage, previous_node)
+    def pop_global_minimum():
+        """Pop the minimum entry among all stage-specific heaps."""
+        best_stage = None
+        best_item = None
+        for stage in range(stage_count):
+            while heaps[stage]:
+                check_timeout(start_time)
+                cost, node = heaps[stage][0]
+                if cost != distance[stage][node] or settled[stage][node]:
+                    heap_stats.pop(heaps[stage], stage)
+                    heap_stats.mark_stale()
+                else:
+                    break
+            if heaps[stage]:
+                item = heaps[stage][0]
+                if best_item is None or item < best_item:
+                    best_item = item
+                    best_stage = stage
+        if best_stage is None:
+            return None
+        cost, node = heap_stats.pop(heaps[best_stage], best_stage)
+        return best_stage, node, cost
 
-        selected_hosts = [selected_host_by_layer[layer] for layer in range(layer_count)]
-        for stage in physical_path_by_stage:
-            physical_path_by_stage[stage].reverse()
+    target = None
+    while True:
+        check_timeout(start_time)
+        item = pop_global_minimum()
+        if item is None:
+            break
+        stage, node, current_cost = item
+        if settled[stage][node]:
+            continue
+        settled[stage][node] = True
+
+        # The final layer is already completed in stage L.
+        if stage == layer_count and node == destination:
+            target = (stage, node)
+            break
+
+        # A layer may be placed at the current node without traversing a
+        # physical link.  This is the implicit zero-cost imaginary link.
+        advance_to_next_stage(stage, node, current_cost)
+
+        # Continue searching the current physical graph stage.  Whenever
+        # a better label for a candidate node is found, MSPR also inserts
+        # the corresponding next-stage label immediately.
+        for next_node in physical_network.successors(node):
+            check_timeout(start_time)
+            next_cost = current_cost + communication_cost(node, next_node, stage)
+            if next_cost < distance[stage][next_node]:
+                distance[stage][next_node] = next_cost
+                parent[stage][next_node] = (
+                    stage,
+                    node,
+                    "physical",
+                    (node, next_node, stage),
+                )
+                heap_stats.push(
+                    heaps[stage],
+                    (next_cost, next_node),
+                    stage,
+                )
+                advance_to_next_stage(stage, next_node, next_cost)
+
+    check_timeout(start_time)
+    if target is None:
+        raise RuntimeError("MSPR could not find a feasible placement path.")
+    end_time = time.perf_counter()
+    mspr_elapsed = (end_time - start_time) * 1000
+    objective_value = distance[target[0]][target[1]]
+
+    # Reconstruct placements and physical links from the MSPR parent map.
+    selected_host_by_layer = {}
+    physical_path_by_stage = {}
+    current = target
+    while current != (0, origin):
+        stage, node = current
+        previous = parent[stage][node]
+        if previous is None:
+            raise RuntimeError("Incomplete MSPR parent information.")
+        previous_stage, previous_node, action, payload = previous
+        if action == "placement":
+            layer = payload
+            selected_host_by_layer[layer] = node
+        elif action == "physical":
+            i, j, physical_stage = payload
+            physical_path_by_stage.setdefault(physical_stage, []).append((i, j))
+        current = (previous_stage, previous_node)
+
+    selected_hosts = [selected_host_by_layer[layer] for layer in range(layer_count)]
+    for stage in physical_path_by_stage:
+        physical_path_by_stage[stage].reverse()
 
     # Output reconstruction compatible with the existing result files.
     physical_node_count = len(physical_nodes)
@@ -431,27 +437,33 @@ def main():
         for layer in range(layer_count)
     )
 
+    input_link_delay = stage_path_cost(
+        0,
+        lambda i, j, _stage: delay[i, j]
+        + (0 if is_test else delay.get((j, i), delay[i, j])),
+    )
     link_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
+    link_delay_by_layer[-1] = input_link_delay
     activation_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: bs * activation_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
     gradient_delay_by_layer = {
         layer: stage_path_cost(
             layer + 1,
             lambda i, j, _stage: bs * gradient_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
 
     results = {
@@ -460,14 +472,19 @@ def main():
         "elapsed_time": mspr_elapsed,
         "number_of_physical_nodes": len(physical_nodes),
         "number_of_physical_links": edge_count,
-        "number_of_mspr_states": layer_count * len(physical_nodes),
-        "number_of_mspr_heaps": layer_count,
-        "heap_statistics": heap_stats.as_dict(heaps if layer_count > 1 else []),
+        "number_of_mspr_states": stage_count * len(physical_nodes),
+        "number_of_mspr_heaps": stage_count,
+        "heap_statistics": heap_stats.as_dict(heaps),
         "capacity_constraints": "ignored",
         "x": service_path,
         "physical_path": physical_path,
         "imaginary_link_placement": placement,
         "splitting_points": splitting_points,
+        "input_bytes_per_sample": input_bytes_per_sample,
+        "input_batch_bytes": input_batch_bytes,
+        "input_transmission_delay": stage_path_cost(
+            0, lambda i, j, _stage: input_link_transmission_delay(i, j)
+        ),
         "overall_forward_propagation_delay": forward_delay,
         "overall_link_propagation_delay": sum(link_delay_by_layer.values()),
         "overall_activation_transmission_delay": sum(
@@ -481,7 +498,7 @@ def main():
         "link_propagation_delay": link_delay_by_layer,
         "activation_transmission_delay": activation_delay_by_layer,
         "activation_bytes": {
-            layer: activation_bytes[layer] for layer in range(layer_count - 1)
+            layer: activation_bytes[layer] for layer in range(layer_count)
         },
     }
 
@@ -497,7 +514,7 @@ def main():
         }
         results["gradient_transmission_delay"] = gradient_delay_by_layer
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(layer_count - 1)
+            layer: gradient_bytes[layer] for layer in range(layer_count)
         }
 
     os.makedirs(resdir, exist_ok=True)

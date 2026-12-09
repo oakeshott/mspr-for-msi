@@ -12,6 +12,24 @@ parser = argparse.ArgumentParser(
     description="Model splitting with independent placement variables"
 )
 parser.add_argument("--bs", type=int, default=128)
+input_options = parser.add_mutually_exclusive_group()
+input_options.add_argument(
+    "--image-size",
+    type=int,
+    nargs=2,
+    metavar=("HEIGHT", "WIDTH"),
+    help="Uncompressed image dimensions in pixels (default: 224 224).",
+)
+input_options.add_argument(
+    "--input-bytes-per-sample",
+    type=int,
+    help="Exact or estimated payload per sample in bytes (e.g. for JPEG).",
+)
+parser.add_argument(
+    "--bytes-per-pixel",
+    type=int,
+    help="Bytes per uncompressed pixel across all channels (default: 12 for RGB FP32).",
+)
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--datadir", type=str, default="data")
 parser.add_argument("--resdir", "-o", type=str, default="results")
@@ -20,6 +38,18 @@ parser.add_argument("--is_test", action="store_true")
 parser.add_argument("--is_cpu", action="store_true")
 parser.add_argument("--capacity", type=float, default=None)
 args = parser.parse_args()
+if args.input_bytes_per_sample is not None:
+    if args.input_bytes_per_sample < 0:
+        parser.error("--input-bytes-per-sample must be non-negative")
+    if args.bytes_per_pixel is not None:
+        parser.error("--bytes-per-pixel cannot be used with --input-bytes-per-sample")
+    input_bytes_per_sample = args.input_bytes_per_sample
+else:
+    height, width = args.image_size or (224, 224)
+    bytes_per_pixel = 12 if args.bytes_per_pixel is None else args.bytes_per_pixel
+    if min(height, width, bytes_per_pixel) <= 0:
+        parser.error("image dimensions and bytes per pixel must be positive")
+    input_bytes_per_sample = height * width * bytes_per_pixel
 
 bs = args.bs
 seed = args.seed
@@ -86,6 +116,10 @@ def main():
     edge_delay = nx.get_edge_attributes(physical_network, "delay")
     rate = {(i, j): bandwidth[(i, j)] / 8 for i, j in physical_edges}
     delay = {(i, j): edge_delay[(i, j)] * 1e-3 for i, j in physical_edges}
+    input_batch_bytes = bs * input_bytes_per_sample
+
+    def input_link_transmission_delay(i, j):
+        return input_batch_bytes / rate[i, j]
 
     total_fwd = sum(fwd_flops)
     if total_fwd <= 0:
@@ -156,13 +190,6 @@ def main():
             f"one_host_for_layer_{layer}",
         )
 
-    # Match the boundary restrictions of the original formulation.
-    problem += z[origin, 0] == 1, "first_layer_at_origin"
-    problem += (
-        z[destination, layer_count - 1] == 1,
-        "last_layer_at_destination",
-    )
-
     # Physical flow for every segment.  The right-hand side is
     # source_indicator - destination_indicator, so z variables select the
     # endpoints while p variables select the physical path between them.
@@ -223,21 +250,17 @@ def main():
     #         )
 
     def physical_link_cost(i, j, segment):
-        # This follows the objective convention of the existing programs:
-        # source -> first layer has no communication term; communication for
-        # layer k is charged on segment k+1, except after the final layer.
-        if segment == 0:
-            return 0.0
-
         value = delay[i, j]
         if not is_test:
             value += delay.get((j, i), delay[i, j])
 
-        if 1 <= segment <= layer_count - 1:
-            layer = segment - 1
-            value += bs * activation_bytes[layer] / rate[i, j]
-            if not is_test:
-                value += bs * gradient_bytes[layer] / rate[i, j]
+        if segment == 0:
+            return value + input_link_transmission_delay(i, j)
+
+        layer = segment - 1
+        value += bs * activation_bytes[layer] / rate[i, j]
+        if not is_test:
+            value += bs * gradient_bytes[layer] / rate[i, j]
         return value
 
     placement_cost = {}
@@ -412,14 +435,14 @@ def main():
             lambda i, j, _segment: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for segment in range(1, layer_count + 1)
+        for segment in range(layer_count + 1)
     )
     activation_delay = sum(
         path_cost(
             segment,
             lambda i, j, current_segment: (
                 bs * activation_bytes[current_segment - 1] / rate[i, j]
-                if 1 <= current_segment <= layer_count - 1
+                if current_segment > 0
                 else 0
             ),
         )
@@ -430,13 +453,18 @@ def main():
             segment,
             lambda i, j, current_segment: (
                 bs * gradient_bytes[current_segment - 1] / rate[i, j]
-                if 1 <= current_segment <= layer_count - 1
+                if current_segment > 0
                 else 0
             ),
         )
         for segment in range(layer_count + 1)
     )
 
+    results["input_bytes_per_sample"] = input_bytes_per_sample
+    results["input_batch_bytes"] = input_batch_bytes
+    results["input_transmission_delay"] = path_cost(
+        0, lambda i, j, _segment: input_link_transmission_delay(i, j)
+    )
     results["overall_forward_propagation_delay"] = forward_delay
     results["overall_link_propagation_delay"] = link_delay
     results["overall_activation_transmission_delay"] = activation_delay
@@ -450,7 +478,7 @@ def main():
             layer + 1,
             lambda i, j, _segment: bs * activation_bytes[layer] / rate[i, j],
         )
-        for layer in range(layer_count - 1)
+        for layer in range(layer_count)
     }
     results["link_propagation_delay"] = {
         layer: path_cost(
@@ -458,10 +486,10 @@ def main():
             lambda i, j, _segment: delay[i, j]
             + (0 if is_test else delay.get((j, i), delay[i, j])),
         )
-        for layer in range(layer_count)
+        for layer in range(-1, layer_count)
     }
     results["activation_bytes"] = {
-        layer: activation_bytes[layer] for layer in range(layer_count - 1)
+        layer: activation_bytes[layer] for layer in range(layer_count)
     }
 
     if not is_test:
@@ -477,10 +505,10 @@ def main():
                 layer + 1,
                 lambda i, j, _segment: bs * gradient_bytes[layer] / rate[i, j],
             )
-            for layer in range(layer_count - 1)
+            for layer in range(layer_count)
         }
         results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(layer_count - 1)
+            layer: gradient_bytes[layer] for layer in range(layer_count)
         }
 
     output_filename = f"{resdir}/lp_z_bs{bs}_seed{seed}_is_test{is_test}.json"
@@ -502,11 +530,11 @@ def main():
     print("is_cpu =", is_cpu)
     print("origin =", origin, "destination =", destination)
     print("last layer flops =", fwd_flops[-1])
-    print("destination tau =", tau[destination])
-    print("destination kappa =", kappa[destination])
+    print("final layer host tau =", tau[selected_hosts[-1]])
+    print("final layer host kappa =", kappa[selected_hosts[-1]])
     print(
         "last layer compute delay =",
-        tau[destination] + kappa[destination] * fwd_flops[-1],
+        tau[selected_hosts[-1]] + kappa[selected_hosts[-1]] * fwd_flops[-1],
     )
 
 
