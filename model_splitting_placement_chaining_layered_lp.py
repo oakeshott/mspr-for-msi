@@ -201,7 +201,9 @@ def main():
     )
     y = {}
     for u, v in layered_graph.edges():
-        y[u, v] = pulp.LpVariable(f"y_{u[0]}_{u[1]}_{v[0]}_{v[1]}", 0, 1, pulp.LpBinary)
+        y[u, v] = pulp.LpVariable(
+            f"y_{u[0]}_{u[1]}_{v[0]}_{v[1]}", 0, 1, pulp.LpContinuous
+        )
     # print(f"Number of path variables: {len(y)}")
 
     # A single source-to-sink path in the layered graph.
@@ -404,9 +406,7 @@ def main():
     results["overall_activation_transmission_delay"] = sum(
         results["activation_transmission_delay"].values()
     )
-    results["activation_bytes"] = {
-        layer: activation_bytes[layer] for layer in range(L)
-    }
+    results["activation_bytes"] = {layer: activation_bytes[layer] for layer in range(L)}
 
     if not is_test:
         backward_delays = {
@@ -423,9 +423,7 @@ def main():
         results["overall_gradient_transmission_delay"] = sum(
             results["gradient_transmission_delay"].values()
         )
-        results["gradient_bytes"] = {
-            layer: gradient_bytes[layer] for layer in range(L)
-        }
+        results["gradient_bytes"] = {layer: gradient_bytes[layer] for layer in range(L)}
 
     results["objective_value"] = pulp.value(problem.objective)
     results["elapsed_time"] = elapsed_time

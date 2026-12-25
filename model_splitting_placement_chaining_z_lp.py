@@ -165,14 +165,14 @@ def main():
 
     z = {
         (node, layer): pulp.LpVariable(
-            f"z_{node}_{layer}", lowBound=0, upBound=1, cat=pulp.LpBinary
+            f"z_{node}_{layer}", lowBound=0, upBound=1, cat=pulp.LpContinuous
         )
         for node in physical_nodes
         for layer in range(layer_count)
     }
     p = {
         (i, j, segment): pulp.LpVariable(
-            f"p_{i}_{j}_{segment}", lowBound=0, upBound=1, cat=pulp.LpBinary
+            f"p_{i}_{j}_{segment}", lowBound=0, upBound=1, cat=pulp.LpContinuous
         )
         for segment in range(layer_count + 1)
         for i, j in physical_edges
